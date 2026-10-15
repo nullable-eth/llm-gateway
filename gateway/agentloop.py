@@ -25,7 +25,7 @@ import time
 
 import httpx
 
-from . import config, packs, tools
+from . import config, inbox as inboxes, packs, tools
 from .capture.sse import ChatAccumulator
 
 log = logging.getLogger("gateway")
@@ -182,7 +182,7 @@ def _render_finish(args: dict) -> str:
 
 
 async def run(client, upstream: str, body: dict, auth: str, compactor,
-              emit=None) -> tuple[dict, list]:
+              emit=None, inbox=None) -> tuple[dict, list]:
     """Returns (final upstream response, full message list including tool traffic).
 
     `emit`, when given, is an async callable receiving chat-completion deltas
@@ -190,6 +190,10 @@ async def run(client, upstream: str, body: dict, auth: str, compactor,
     step's thinking, a line per tool call, and the answer, token by token.
     That is what lets a streaming client show live thinking and a real
     "thought for" time instead of one burst when the whole loop is done.
+
+    `inbox` (inbox.Inbox), when given, carries messages the caller sent while
+    the run was working. They join the conversation before the next model call
+    and the run carries on with them; see inbox.py.
     """
     messages = list(body.get("messages") or [])
     headers = {"Authorization": auth} if auth else {}
@@ -215,7 +219,20 @@ async def run(client, upstream: str, body: dict, auth: str, compactor,
         pass
 
     for step in itertools.count():
-        if config.TOOL_MAX_STEPS and step >= config.TOOL_MAX_STEPS:
+        # Steering: what the caller said while the last step ran comes first.
+        # It may change the whole task, so whatever the loop had concluded on
+        # its own (stuck, out of budget, empty answer) no longer applies.
+        steer = inbox.take() if inbox is not None else []
+        if steer:
+            for text in steer:
+                messages.append({"role": "user", "content": inboxes.STEER + text})
+            log.info("agentloop: %d operator message(s) taken in before step %d",
+                     len(steer), step)
+            force, stale_steps, asked_again, length_cuts = None, 0, False, 0
+            if emit is not None:
+                await emit({"reasoning_content":
+                            "\n\n[operator] new message received; changing course\n\n"})
+        if config.TOOL_MAX_STEPS and step >= config.TOOL_MAX_STEPS and not steer:
             break
         # Out of time means either configured budget: the tool budget, or so
         # little left against the hard deadline that another tool step could
@@ -361,11 +378,13 @@ async def run(client, upstream: str, body: dict, auth: str, compactor,
                 last.setdefault("choices", [{}])[0]["message"] = {
                     "role": "assistant", "content": text}
                 log.warning("agentloop: still empty; returned reasoning/placeholder")
+            if inbox is not None and not inbox.close_if_empty():
+                continue            # a message arrived while it answered: read on
             return last, messages
 
         # finish() ends the run. Its fields become the answer, so a caller
         # whose prompt asks for a structured report gets one.
-        empty_finish = False
+        empty_finish = reopened = False
         for call in calls:
             if ((call.get("function") or {}).get("name")) == "finish":
                 report = _render_finish(_args_of(call))
@@ -388,9 +407,14 @@ async def run(client, upstream: str, body: dict, auth: str, compactor,
                     await emit({"content": report})
                 last.setdefault("choices", [{}])[0]["message"] = dict(assistant)
                 last["choices"][0]["finish_reason"] = "stop"
+                if inbox is not None and not inbox.close_if_empty():
+                    reopened = True     # a message arrived while it answered: read on
+                    break
                 return last, messages
         if empty_finish:
             force = FORCED          # the next step is tool-free by definition
+            continue
+        if reopened:
             continue
 
         progressed = False
@@ -469,4 +493,6 @@ async def run(client, upstream: str, body: dict, auth: str, compactor,
         except Exception:
             log.exception("agentloop: mid-run compaction failed; continuing")
 
+    if inbox is not None:
+        inbox.closed = True
     return last or {}, messages

@@ -48,6 +48,7 @@ from gateway.main import app as proxy_app, writer               # noqa: E402
 PROXY = "http://127.0.0.1:18010"
 NEXT: dict = {}
 NEXT_QUEUE: list = []   # popped per upstream call, for multi-step loops
+STEER_UPSTREAM: list = []   # every model call's body, for the steering checks
 FAILURES: list = []
 BAD_HISTORY: list = []   # requests llama.cpp would have refused
 NO_USER: list = []       # requests with no user turn (template refuses them)
@@ -123,6 +124,7 @@ async def completions(request: Request):
                 BAD_HISTORY.append(c)
                 return JSONResponse({"error": {"code": 500, "message":
                     "Failed to parse tool call arguments as JSON"}}, status_code=500)
+    STEER_UPSTREAM.append(body)
     spec = NEXT_QUEUE.pop(0) if NEXT_QUEUE else dict(NEXT)
     if spec.get("status"):
         return JSONResponse({"error": {"message": "fake failure"}},
@@ -1202,6 +1204,86 @@ async def run_proxy() -> None:
             if not gmain._RUNS:
                 break
             await asyncio.sleep(0.1)
+
+        print("\n[proxy] steering a run that is still working (X-Run-Id)")
+        STEER_UPSTREAM.clear()
+
+        async def steer(run_id, text, headers=AUTH):
+            async with httpx.AsyncClient(timeout=10) as c:
+                r = await c.post(f"{PROXY}/__runs/{run_id}/messages",
+                                 json={"content": text}, headers=headers)
+            return r.status_code
+
+        async def steered_run(run_id, queue, text, when="reasoning_content"):
+            """Start a streamed run, and send `text` to it the first time a
+            frame containing `when` arrives. Returns (status, answer)."""
+            NEXT_QUEUE[:] = queue
+            payload = {"model": "m", "stream": True,
+                       "messages": [{"role": "user", "content": "investigate the spike"}]}
+            sent, answer = None, ""
+            async with httpx.AsyncClient(timeout=30) as c:
+                async with c.stream("POST", f"{PROXY}/v1/chat/completions", json=payload,
+                                    headers={**AUTH, "X-Run-Id": run_id}) as r:
+                    async for line in r.aiter_lines():
+                        if sent is None and when in line:
+                            sent = await steer(run_id, text)
+                        if line.startswith("data: {"):
+                            d = json.loads(line[6:])["choices"][0]["delta"]
+                            answer += d.get("content") or ""
+            return sent, answer
+
+        slow_tool_step = {"reasoning": "looking at flows " * 20, "delay": 0.02,
+                          "tool_calls": [{"id": "st1", "type": "function", "function": {
+                              "name": "kubernetes_pods_list",
+                              "arguments": '{"namespace": "monitoring"}'}}]}
+        code, answer = await steered_run(
+            "run-a", [slow_tool_step, {"content": "Stopped; proposing the PR instead."}],
+            "stop investigating and propose a PR")
+        check("a message for a live run is accepted (202)", code == 202, code)
+        last_msgs = (STEER_UPSTREAM[-1].get("messages") or []) if STEER_UPSTREAM else []
+        check("the run's next step carries the operator's message as a user turn",
+              last_msgs and last_msgs[-1]["role"] == "user"
+              and "stop investigating and propose a PR" in last_msgs[-1]["content"]
+              and "takes priority" in last_msgs[-1]["content"],
+              str(last_msgs[-1:])[:300])
+        check("and it lands after the tool result, so the history stays renderable",
+              len(last_msgs) >= 2 and last_msgs[-2]["role"] == "tool",
+              [m["role"] for m in last_msgs])
+        check("the steered run answers the new instruction",
+              "proposing the PR" in answer, answer[:200])
+        check("a finished run is no longer steerable (404)",
+              await steer("run-a", "too late") == 404)
+        check("a run nobody named is not steerable (404)",
+              await steer("never-started", "hello") == 404)
+
+        # A message that lands while the run is writing its final answer must
+        # not be lost: the run keeps going instead of returning.
+        STEER_UPSTREAM.clear()
+        code, answer = await steered_run(
+            "run-b", [{"content": "All quiet. " * 30, "delay": 0.02, "piece": 4},
+                      {"content": "Changed course as asked."}],
+            "actually, check the WAN too", when='"content"')
+        check("a message during the final answer is accepted", code == 202, code)
+        check("the run reads it instead of returning (one more model call)",
+              len(STEER_UPSTREAM) == 2 and "check the WAN too"
+              in json.dumps(STEER_UPSTREAM[-1].get("messages")), len(STEER_UPSTREAM))
+        check("and the caller gets the answer to it",
+              answer.endswith("Changed course as asked."), answer[-80:])
+
+        # Only whoever started a run may steer it.
+        NEXT_QUEUE[:] = [{"reasoning": "slow " * 80, "delay": 0.02, "content": "done"}]
+        payload = {"model": "m", "stream": True,
+                   "messages": [{"role": "user", "content": "slow one"}]}
+        forbidden = None
+        async with httpx.AsyncClient(timeout=30) as c:
+            async with c.stream("POST", f"{PROXY}/v1/chat/completions", json=payload,
+                                headers={**AUTH, "X-Run-Id": "run-c"}) as r:
+                async for line in r.aiter_lines():
+                    if forbidden is None and "reasoning_content" in line:
+                        forbidden = await steer("run-c", "hijack",
+                                                {"Authorization": "Bearer someone-else"})
+        check("a different Authorization cannot steer a run (403)", forbidden == 403,
+              forbidden)
     finally:
         gcfg.TOOLS_ENABLED = was_enabled
         NEXT_QUEUE.clear()

@@ -19,7 +19,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from prometheus_client import generate_latest
 
-from . import agentloop, compact, config, forward, metrics, policy, tools
+from . import agentloop, compact, config, forward, inbox, metrics, policy, tools
 from .capture import normalize, sse, store
 from .capture.writer import Writer
 
@@ -74,6 +74,23 @@ async def healthz():
 async def prom():
     return PlainTextResponse(generate_latest(),
                              media_type="text/plain; version=0.0.4")
+
+
+@app.post("/__runs/{run_id}/messages")
+async def steer(run_id: str, request: Request):
+    """A message for a run that is still working (X-Run-Id); see inbox.py.
+    202: it will be read before the run's next step. 404: no such live run,
+    so the caller should start a new one."""
+    try:
+        obj = await request.json()
+    except ValueError:
+        obj = None
+    text = (obj or {}).get("content") if isinstance(obj, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return JSONResponse({"error": "content (a non-empty string) is required"},
+                            status_code=400)
+    code = inbox.post(run_id, request.headers.get("authorization") or "", text.strip())
+    return JSONResponse({"delivered": code == 202}, status_code=code)
 
 
 @app.get("/__capture/status")
@@ -406,25 +423,30 @@ async def proxy(path: str, request: Request):
         loop_body["messages"] = policy.apply(loop_body.get("messages") or [])
         sent = list(loop_body["messages"])
         wants_stream = bool(parsed.get("stream"))
+        box = inbox.open_for(request.headers.get("x-run-id"), auth)
+
+        async def steered(emit=None):
+            try:
+                return await agentloop.run(client, config.UPSTREAM, loop_body, auth,
+                                           request.app.state.compactor, emit=emit,
+                                           inbox=box)
+            finally:
+                inbox.close(box)
         if wants_stream:
             def on_done(final, produced):
                 metrics.REQUESTS.labels(endpoint=endpoint, streamed="true").inc()
                 metrics.TOOL_STEPS.inc(max(0, len(produced) - len(sent)))
                 _record_loop(parsed, produced[len(sent):], started,
                              request.headers, compaction)
-            compactor = request.app.state.compactor
             return _live_stream(
                 str(parsed.get("model") or "gateway"),
-                lambda emit: agentloop.run(client, config.UPSTREAM, loop_body,
-                                           auth, compactor, emit=emit),
+                steered,
                 on_done,
                 detached=(request.headers.get("x-run-detached") or "").strip().lower()
                 in ("1", "true", "yes"),
                 request=request)
         try:
-            final, produced = await agentloop.run(
-                client, config.UPSTREAM, loop_body, auth,
-                request.app.state.compactor)
+            final, produced = await steered()
         except httpx.TimeoutException as e:
             # 504, never 502. The distinction is the caller's whole retry
             # policy: 502 means "the brain is not there", which is a model

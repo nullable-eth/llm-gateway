@@ -119,6 +119,22 @@ inference key may do, and restrict who can reach the model port.
 
 Full list in `gateway/config.py`, which is the only place env is read.
 
+## Steering a run that is working
+
+A tool run can go on for a long time, and whoever started it may change their
+mind meanwhile. A caller that names its run with `X-Run-Id: <id>` can send it a
+message while it works:
+
+    POST /__runs/<id>/messages   {"content": "stop that and open the PR instead"}
+
+with the same `Authorization` header the run was started with. `202` means the
+message joins the conversation as a user turn before the run's next model call
+(between steps, never in the middle of a tool call). A message that arrives
+while the run is writing its answer is still read: the run carries on instead
+of returning. `404` means there is no live run by that id (it already
+finished), so start a new one; `403` means a different caller. Requests without
+`X-Run-Id` are not steerable and behave exactly as before.
+
 ## Known edges
 
 - **Streaming with tools is stitched live.** A tool run is many upstream
