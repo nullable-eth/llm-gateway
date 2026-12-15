@@ -77,6 +77,10 @@ COMPACT_KEEP_TAIL = int(os.environ.get("COMPACT_KEEP_TAIL", "8"))
 # Generation headroom assumed when a request sets no max_tokens.
 COMPACT_RESERVE = int(os.environ.get("COMPACT_RESERVE", "8192"))
 COMPACT_SUMMARY_TOKENS = int(os.environ.get("COMPACT_SUMMARY_TOKENS", "2000"))
+# What a summarising call reads of any one message when the span to summarise
+# does not fit the window in one call. A 300k-character tool listing adds
+# nothing to a 2000-token state note that its first and last 12k don't.
+COMPACT_SUMMARY_MSG_CHARS = int(os.environ.get("COMPACT_SUMMARY_MSG_CHARS", "12000"))
 # Summaries are cached by the exact span they cover, so a client that resends
 # its whole history every turn pays for one summary, not one per turn.
 COMPACT_CACHE_MAX = int(os.environ.get("COMPACT_CACHE_MAX", "256"))

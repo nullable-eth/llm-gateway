@@ -42,7 +42,10 @@ reasoning and mistake it for an archived conclusion.
 `[system…, state summary, recent tail]`. The vault still holds the
 conversation verbatim, so this costs nothing archivally — the transcript stays
 complete and the reply records `context_compacted`. Token counts are exact,
-from the server's own `/apply-template` and `/tokenize`.
+from the server's own `/apply-template` and `/tokenize`. A middle too big for
+one summarising call (it can be bigger than the window itself) is read as a
+transcript in parts that fit, each message clipped to
+`COMPACT_SUMMARY_MSG_CHARS`, the state note carried from part to part.
 
 **tools** runs the loop: call the model, execute what it asks for, repeat,
 return one finished answer. The tools are whatever **one MCP endpoint**
@@ -100,6 +103,7 @@ inference key may do, and restrict who can reach the model port.
 | `COMPACT_ENABLED` | `1` | Summarise oversized conversations |
 | `COMPACT_AT` | `0.75` | Fraction of context a prompt may occupy |
 | `COMPACT_KEEP_TAIL` | `8` | Recent messages kept verbatim |
+| `COMPACT_SUMMARY_MSG_CHARS` | `12000` | What a summarising call reads of one message, when the middle needs more than one call |
 | `COMPACT_N_CTX` | `0` | Override the probed window — **set this when the server runs more than one slot**, since what matters is `n_ctx / n_parallel` |
 | `GATEWAY_STRIP_SAMPLING` | `0` | Drop client sampling fields (`temperature`, `top_p`, `top_k`, `min_p`, penalties, …) so the model server's `--temp`/`--top-p`/… flags always apply. The archive still records what the client sent |
 | `GATEWAY_SAMPLING_KEEP_CLIENTS` | `agentmemory-filing` | `X-Capture-Client` names whose sampling is deliberate and kept |

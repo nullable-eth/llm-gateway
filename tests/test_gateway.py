@@ -28,6 +28,7 @@ os.environ.update(
     CAPTURE_MAX_OPEN_S="999999",
     COMPACT_RESERVE="100",
     COMPACT_KEEP_TAIL="4",
+    COMPACT_SUMMARY_TOKENS="200",
     MCP_URL="http://127.0.0.1:18000/mcp",
     MCP_TOKEN="mcptest",
 )
@@ -52,6 +53,8 @@ STEER_UPSTREAM: list = []   # every model call's body, for the steering checks
 FAILURES: list = []
 BAD_HISTORY: list = []   # requests llama.cpp would have refused
 NO_USER: list = []       # requests with no user turn (template refuses them)
+SUMMARY_CALLS: list = []  # the compactor's summarising requests, by prompt size
+OVERFLOW: list = []       # summarising requests larger than the fake's window
 
 fake = FastAPI()
 
@@ -104,6 +107,17 @@ async def completions(request: Request):
     LAST_UPSTREAM.update(body)
     last = (body.get("messages") or [{}])[-1].get("content") or ""
     if last.startswith("STOP."):                 # the compactor's summary call
+        # Like llama.cpp: a prompt bigger than the window is refused outright,
+        # summary or not (2026-12-15: a 310k-token span sent to a 262k model).
+        n_prompt = sum(len(str(m.get("content") or ""))
+                       for m in body.get("messages") or []) // 4
+        SUMMARY_CALLS.append(n_prompt)
+        if n_prompt > FAKE_N_CTX:
+            OVERFLOW.append(n_prompt)
+            return JSONResponse({"error": {"code": 400, "type": "exceed_context_size_error",
+                "message": f"request ({n_prompt} tokens) exceeds the available context "
+                           f"size ({FAKE_N_CTX} tokens), try increasing it"}},
+                status_code=400)
         return {"id": "s", "model": "m", "choices": [
             {"index": 0, "finish_reason": "stop", "message": {
                 "role": "assistant",
@@ -607,6 +621,37 @@ async def run_all():
           str([m.get("role") for m in up[:4]]))
     check("and the model can render it (no 'No user query' refusal)",
           not NO_USER and "three picks" in json.dumps(obj), str(obj)[:200])
+
+    print("\n[9c3] a span bigger than the window is summarised in parts")
+    # 2026-12-15: Streamystats' chat listed the library through name searches
+    # and a 500-row history; the span to summarise (310k tokens) was itself
+    # bigger than the window, so the summarising call failed like the request.
+    huge = [{"role": "system", "content": "You are a media assistant."},
+            {"role": "user", "content": "what shows have I not watched that end cleanly?"}]
+    for i in range(8):
+        huge.append({"role": "assistant", "content": None, "tool_calls": [
+            {"id": f"h{i}", "type": "function",
+             "function": {"name": "searchItems", "arguments": '{"query":"a"}'}}]})
+        # one result alone is ~10x the fake's 2000-token window
+        size = 80_000 if i == 3 else 3_000
+        huge.append({"role": "tool", "tool_call_id": f"h{i}",
+                     "content": f"items {i} " + "q" * size})
+    SUMMARY_CALLS.clear()
+    OVERFLOW.clear()
+    NEXT = {"content": "Firefly ends cleanly."}
+    obj = await chat(huge, stream=False, headers=AUTH)
+    up = LAST_UPSTREAM.get("messages", [])
+    check("it is compacted instead of forwarded to fail",
+          len(up) < len(huge)
+          and any("[COMPACTED CONVERSATION STATE]" in str(m.get("content", ""))
+                  for m in up), f"{len(huge)} -> {len(up)}")
+    check("no summarising call is bigger than the window",
+          not OVERFLOW and SUMMARY_CALLS, f"calls={SUMMARY_CALLS} over={OVERFLOW}")
+    check("it took more than one call", len(SUMMARY_CALLS) > 1, str(SUMMARY_CALLS))
+    check("the question survives and the answer comes back",
+          [m.get("content") for m in up if m.get("role") == "user"]
+          == ["what shows have I not watched that end cleanly?"]
+          and "Firefly" in json.dumps(obj), str(obj)[:200])
 
     print("\n[9d] compaction never breaks a request")
     NEXT = {"content": "unauth answer"}
