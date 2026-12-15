@@ -56,6 +56,30 @@ def _digest(obj) -> str:
     ).hexdigest()
 
 
+def _clip(text: str, cap: int) -> str:
+    """At most about cap characters: the start and the end, with the cut said."""
+    if len(text) <= cap:
+        return text
+    head = cap * 2 // 3
+    return (f"{text[:head]}\n[... {len(text) - cap} of {len(text)} characters "
+            f"omitted ...]\n{text[len(text) - (cap - head):]}")
+
+
+def _transcript_line(m: dict, cap: int) -> str:
+    """One message as plain text, clipped to cap. Plain text because a part of
+    a span can start with a tool result whose call is in the previous part, and
+    a chat template refuses an orphaned tool message."""
+    c = m.get("content")
+    text = c if isinstance(c, str) else (json.dumps(c, ensure_ascii=False) if c else "")
+    calls = []
+    for tc in m.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        calls.append(f"{fn.get('name')}({fn.get('arguments') or ''})")
+    if calls:
+        text = (text + "\n" if text else "") + "calls: " + "; ".join(calls)
+    return f"[{m.get('role') or '?'}] {_clip(text, cap)}"
+
+
 def _chars(messages: list) -> int:
     n = 0
     for m in messages:
@@ -153,14 +177,61 @@ class Compactor:
             break
         return head, cut
 
-    async def _summary_for(self, span: list, auth: str) -> str:
+    async def _fits(self, messages: list, auth: str, limit: int) -> bool:
+        prompt = messages + [{"role": "user", "content": SUMMARY_PROMPT}]
+        return await self.count_tokens(prompt, auth) <= limit
+
+    async def _summarise_span(self, span: list, auth: str, n_ctx: int) -> str:
+        """A state note for span, in as many calls as it takes to fit.
+
+        The span is what is being compacted because the conversation outgrew
+        the window, so it can be bigger than the window itself, and one call
+        then fails exactly like the request it was meant to save (2026-12-15:
+        a 310k-token span sent to a 262k model). One call when it fits;
+        otherwise a transcript, each message clipped, read in parts that fit,
+        each part's call given the note so far and returning the new one.
+        """
+        limit = int(n_ctx * 0.95) - config.COMPACT_SUMMARY_TOKENS
+        try:
+            whole = await self._fits(span, auth, limit)
+        except Exception:
+            whole = False      # e.g. a template refusing the span: use the transcript
+        if whole:
+            return await self.summarise(span, auth)
+
+        lines = [_transcript_line(m, config.COMPACT_SUMMARY_MSG_CHARS) for m in span]
+
+        def block(part: list, note: str | None) -> dict:
+            intro = ("The conversation to compact, continued:" if note
+                     else "The conversation to compact:")
+            lead = f"{SUMMARY_MARKER} so far:\n{note}\n\n" if note else ""
+            return {"role": "user", "content": lead + intro + "\n" + "\n".join(part)}
+
+        note: str | None = None
+        i = 0
+        while i < len(lines):
+            n = len(lines) - i
+            while not await self._fits([block(lines[i:i + n], note)], auth, limit):
+                if n > 1:
+                    n = (n + 1) // 2
+                elif len(lines[i]) > 1000:
+                    lines[i] = _clip(lines[i], len(lines[i]) // 2)
+                else:
+                    raise ValueError("one message does not fit the window even clipped")
+            note = await self.summarise([block(lines[i:i + n], note)], auth)
+            i += n
+        if note is None:
+            raise ValueError("nothing to summarise")
+        return note
+
+    async def _summary_for(self, span: list, auth: str, n_ctx: int) -> str:
         key = _digest([m.get("role") for m in span] + [_chars(span), len(span),
                                                        _digest(span)])
         hit = _summaries.get(key)
         if hit:
             _summaries[key] = (hit[0], time.time())
             return hit[0]
-        text = await self.summarise(span, auth)
+        text = await self._summarise_span(span, auth, n_ctx)
         _summaries[key] = (text, time.time())
         if len(_summaries) > config.COMPACT_CACHE_MAX:
             for k, _ in sorted(_summaries.items(), key=lambda kv: kv[1][1])[:64]:
@@ -229,7 +300,7 @@ class Compactor:
             return None, info
         try:
             async with self._lock:        # one slot upstream; serialise
-                summaries = [await self._summary_for(part, auth) if part else None
+                summaries = [await self._summary_for(part, auth, n_ctx) if part else None
                              for part in parts]
         except Exception as e:
             log.warning("compact: summarise failed (%s); forwarding unchanged", e)
